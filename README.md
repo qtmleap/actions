@@ -106,7 +106,11 @@ plan are in [docs/shared-apple-cd.md](docs/shared-apple-cd.md) and
   to jobs from the latest exact run attempt. Consumers retain every required check.
 - `runtime/mac_dmg.rb`: shared Developer ID, notarization, staple/assessment, UDZO
   signing and final-byte checksum lifecycle. No upload, promotion or publication.
-- `actions/`: seven step-level composites. CI Ruby/merge steps run in the observed
+- `runtime/hosted_runner.rb`: detects jobs that never got a hosted runner. It backs
+  `actions/retry-unacquired` (automatic rerun from `workflow_run`, no app checkout) and
+  `RerunGuard` (proof that an upload job never started). Rules and caller example are in
+  the consumer contract.
+- `actions/`: seven step-level app composites plus `retry-unacquired`. CI Ruby/merge steps run in the observed
   pinned Ruby 3.4.10 Docker image with readonly source/runtime. Native steps require
   installed Ruby; setup-ruby uses installed rbenv MRI and job-owned frozen Bundler.
 - `templates/`: reviewed local consumer trust anchor and compatibility wrappers.
@@ -139,7 +143,7 @@ release-record step, never conditional on cleanup success. Choose explicit `*.js
 receipt paths, not work/keychain/recovery directories. `expected-source-sha` defaults
 to `github.sha`; every present sha/source_sha/merge_sha must match, preventing an old
 tracked Musicfin receipt from being uploaded for a failed new merge. Fresh receipts
-remain independent of cleanup failure. All composites accept `repo-root: Kotatsu`
+remain independent of cleanup failure. All app composites accept `repo-root: Kotatsu`
 for nested checkouts (default `.`); working-directory/adapter paths are app-relative.
 Validation accepts at most 20
 regular non-symlink JSON objects, each <=1 MiB, scalar receipt fields only, then uploads

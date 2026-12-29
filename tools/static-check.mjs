@@ -22,6 +22,11 @@ for (const [action, names] of Object.entries(inputs)) {
   }
   assert(!text.includes('private-key: ${{ env.'), 'Protected key in environment');
 }
+const rerun = fs.readFileSync('actions/retry-unacquired/action.yml', 'utf8');
+const rerunInputs = [...rerun.split('inputs:\n')[1].split(/^runs:/m)[0].matchAll(/^  ([a-z-]+):$/gm)].map(match => match[1]);
+assert.deepEqual(rerunInputs, ['github-token', 'run-id', 'run-attempt', 'workflows', 'per-branch-workflows', 'runner-label', 'max-attempts']);
+assert(!/^\s+(?:- )?uses:/m.test(rerun), 'Retry must not run other actions or check out code');
+assert(!rerun.split('run: ')[1].includes('${{'), 'Retry inputs must reach the shell as environment variables');
 const token = fs.readFileSync('actions/repository-token/action.yml', 'utf8');
 assert(token.includes('permission-contents: read'));
 assert(token.includes("skip-token-revoke: 'false'"));
@@ -35,7 +40,7 @@ for (const name of modules) {
 }
 assert(!fs.existsSync('runtime/legacy/release_config.rb'));
 const readme = fs.readFileSync('docs/consumer-contract.md', 'utf8');
-for (const names of Object.values(inputs)) for (const name of names) assert(readme.includes('`' + name + '`'));
+for (const names of [...Object.values(inputs), rerunInputs]) for (const name of names) assert(readme.includes('`' + name + '`'));
 const records = fs.readFileSync('actions/release-record/action.yml', 'utf8');
 assert(records.includes('SHARED_EXPECTED_SOURCE_SHA: ${{ inputs.expected-source-sha }}'));
 assert(records.includes('default: ${{ github.sha }}'));
