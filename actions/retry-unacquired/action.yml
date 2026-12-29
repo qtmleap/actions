@@ -13,6 +13,9 @@ inputs:
   workflows:
     description: Space-separated workflow paths that may be rerun
     required: true
+  per-branch-workflows:
+    description: Those of the workflows without side effects, where only a newer run of the same branch and event supersedes a run
+    default: ''
   runner-label:
     description: Hosted runner label whose shortage is retried
     required: true
@@ -29,6 +32,7 @@ runs:
         RETRY_RUN_ID: ${{ inputs.run-id }}
         RETRY_RUN_ATTEMPT: ${{ inputs.run-attempt }}
         RETRY_WORKFLOWS: ${{ inputs.workflows }}
+        RETRY_PER_BRANCH_WORKFLOWS: ${{ inputs.per-branch-workflows }}
         RETRY_RUNNER_LABEL: ${{ inputs.runner-label }}
         RETRY_MAX_ATTEMPTS: ${{ inputs.max-attempts }}
       run: ruby "$RETRY_ACTION_PATH/../../runtime/retry_cli.rb"

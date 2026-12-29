@@ -32,7 +32,7 @@ an explicitly supplied root, with every digest still checked.
 | repository-token | `client-id`, `private-key`, `repository` (`match` or `QuantumLeap`) | `token` |
 | run-adapter | `adapter`, `operation`, `argv-json` (default `[]`), `working-directory` (default `.`) | none |
 | release-record | `name`, `path`, `if-no-files-found` (`ignore`, `warn`, `error`; default `ignore`) | none |
-| retry-unacquired | `github-token`, `run-id`, `run-attempt`, `workflows`, `runner-label`, `max-attempts` (default `10`) | none |
+| retry-unacquired | `github-token`, `run-id`, `run-attempt`, `workflows`, `per-branch-workflows` (default empty), `runner-label`, `max-attempts` (default `10`) | none |
 
 `retry-unacquired` is separate: it runs from a `workflow_run` workflow without any
 checkout, so it has no `repo-root` and reads no lock. See "Retry of jobs that never
@@ -142,6 +142,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           run-attempt: ${{ github.event.workflow_run.run_attempt }}
           workflows: .github/workflows/integration.yaml .github/workflows/deployment.yaml
+          per-branch-workflows: .github/workflows/integration.yaml
           runner-label: xcode-27
 ```
 
@@ -154,7 +155,10 @@ A run is rerun only when all of these hold; everything else is left alone.
    "Never acquired" needs all of: conclusion `cancelled`, the `runner-label` label, no
    runner, no steps, the annotation "The job was not acquired by Runner of type hosted
    even after multiple attempts", and no annotation about a cancellation.
-4. No newer run of the same workflow, branch and event is listed. A pull request must be
+4. No newer run of the same workflow is listed, on any branch, for any event and in any
+   state: branches often ship to the same app, and a run may have uploaded before it
+   failed. For workflows in `per-branch-workflows` only newer runs of the same branch and
+   event count. List only workflows without side effects there. A pull request must be
    open with this head commit. For a push, no other run of the workflow may be waiting.
 
 Every job of attempt N must carry `run_attempt` N ("Re-run failed jobs" lists finished
@@ -181,11 +185,14 @@ Upload jobs must not trust the rerun. Before using credentials they call
 `SharedCI::HostedRunner::RerunGuard.verify!(api:, repository:, run_id:, attempt:, sha:,
 branch:, workflow:, job_name:, label:)`, which reads every earlier attempt from the API
 and raises `SharedCI::HostedRunner::Error` unless `job_name` was never acquired in all of
-them, no job id appears in two attempts, and no newer run is listed. It needs
+them, no job id appears in two attempts, and no newer run of the workflow is listed on any
+branch. A newer manual run counts too, even if it would not upload. It needs
 `actions: read` and `checks: read`. Call it again where the policy is enforced; never pass
 its result along as a variable or output. It cannot notice a list that GitHub serves
 consistently out of date, so the job must also compare its commit with the live branch tip
-right before the upload, inside a concurrency group that serializes uploads.
+right before the upload, inside a concurrency group that serializes uploads. The tip check
+covers only the job's own branch. First attempts do not use this guard: if two branches
+ship to one app, their first attempts can still upload in either order.
 Workflow-level job names must be unique for the guarded job.
 
 ## Pin publication gate

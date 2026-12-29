@@ -14,7 +14,7 @@ begin
   result = hosted::Retry.new(
     api: hosted::Api.new(token: ENV["RETRY_GITHUB_TOKEN"]), repository: ENV["GITHUB_REPOSITORY"], run_id: run_id,
     attempt: hosted.integer(ENV["RETRY_RUN_ATTEMPT"], "run attempt"), workflows: ENV["RETRY_WORKFLOWS"].to_s.split,
-    label: ENV["RETRY_RUNNER_LABEL"], max_attempts: hosted.integer(ENV["RETRY_MAX_ATTEMPTS"], "attempt limit")
+    per_branch_workflows: ENV["RETRY_PER_BRANCH_WORKFLOWS"].to_s.split, label: ENV["RETRY_RUNNER_LABEL"], max_attempts: hosted.integer(ENV["RETRY_MAX_ATTEMPTS"], "attempt limit")
   ).call
   summary.call(result.rerun ? "Retried run #{run_id}" : "Did not retry run #{run_id}", result.reason)
 rescue SharedCI::HostedRunner::Error => error

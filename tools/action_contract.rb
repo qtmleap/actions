@@ -28,7 +28,7 @@ contracts.each do |name, inputs|
 end
 # Runs from workflow_run without any app checkout, so it has no repo-root and reads no consumer lock.
 rerun = YAML.safe_load(File.read("actions/retry-unacquired/action.yml"), aliases: false)
-abort "Input contract changed: retry-unacquired" unless rerun.fetch("inputs").keys == %w[github-token run-id run-attempt workflows runner-label max-attempts]
+abort "Input contract changed: retry-unacquired" unless rerun.fetch("inputs").keys == %w[github-token run-id run-attempt workflows per-branch-workflows runner-label max-attempts]
 abort "Not composite: retry-unacquired" unless rerun.dig("runs", "using") == "composite"
 rerun_steps = rerun.dig("runs", "steps")
 abort "Retry must stay one shell step without interpolation" unless rerun_steps.length == 1 && rerun_steps.first["shell"] == "bash" && !rerun_steps.first.key?("uses") && !rerun_steps.first.fetch("run").include?("${{")

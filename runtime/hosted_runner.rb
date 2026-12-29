@@ -120,11 +120,13 @@ module SharedCI
         messages.any? { |message| message.match?(TIMEOUT) } && messages.none? { |message| message.match?(CANCELLED) }
       end
 
-      # Runs of the same workflow, branch and event that were started later. Asking only for runs created around
-      # or after this one keeps the list short enough to be read completely.
-      def newer_run?(run)
+      # Any later run of the workflow counts, whatever its branch, event or state: branches often ship to the same
+      # app. per_branch narrows this for workflows without side effects. Asking only for runs created around or
+      # after this one keeps the list short enough to be read completely.
+      def newer_run?(run, per_branch: false)
         since = (Time.iso8601(run["created_at"]) - 600).utc.iso8601
-        listed = workflow_runs(run, branch: run["head_branch"], event: run["event"], created: ">=#{since}")
+        scope = per_branch ? { branch: run["head_branch"], event: run["event"] } : {}
+        listed = workflow_runs(run, scope.merge(created: ">=#{since}"))
         raise Error, "The run is missing from its workflow history" unless listed.any? { |other| other["id"] == run["id"] }
         listed.any? { |other| other["run_number"] > run["run_number"] }
       rescue ArgumentError
@@ -200,11 +202,13 @@ module SharedCI
     class Retry
       Result = Struct.new(:rerun, :reason)
 
-      def initialize(api:, repository:, run_id:, attempt:, workflows:, label:, max_attempts: 10, **evidence)
+      def initialize(api:, repository:, run_id:, attempt:, workflows:, label:, per_branch_workflows: [], max_attempts: 10, **evidence)
         raise Error, "Invalid run attempt" unless attempt.is_a?(Integer) && attempt.between?(1, MAX_RUN_ATTEMPT)
         raise Error, "Invalid attempt limit" unless max_attempts.is_a?(Integer) && max_attempts.between?(1, MAX_RUN_ATTEMPT)
         raise Error, "Invalid workflow list" unless workflows.is_a?(Array) && !workflows.empty? && workflows.all? { |path| path.is_a?(String) && path.match?(WORKFLOW) }
+        raise Error, "Invalid per-branch workflow list" unless per_branch_workflows.is_a?(Array) && (per_branch_workflows - workflows).empty?
         @evidence = Evidence.new(api: api, repository: repository, run_id: run_id, label: label, **evidence)
+        @per_branch_workflows = per_branch_workflows
         @attempt = attempt
         @workflows = workflows
         @label = label
@@ -247,7 +251,8 @@ module SharedCI
 
       def refuse_superseded(run)
         return "The pull request is closed or has newer commits." if run["event"] == "pull_request" && !@evidence.current_pull?(run)
-        return "A newer run of this workflow exists for the same branch." if @evidence.newer_run?(run)
+        per_branch = @per_branch_workflows.include?(run["path"])
+        return "A newer run of this workflow exists#{' for the same branch' if per_branch}." if @evidence.newer_run?(run, per_branch: per_branch)
         return "Another run of this workflow is waiting, and a rerun would cancel it." if run["event"] == "push" && @evidence.waiting_run?(run)
         nil
       end
@@ -276,7 +281,7 @@ module SharedCI
           raise Error, "Attempt #{earlier} does not have exactly one #{job_name} job" unless jobs.length == 1
           raise Error, "Attempt #{earlier} may have started #{job_name}" unless evidence.never_acquired?(jobs.first)
         end
-        raise Error, "A newer run of this workflow exists for #{branch}" if evidence.newer_run?(run)
+        raise Error, "A newer run of this workflow exists" if evidence.newer_run?(run)
         true
       rescue TypeError, NoMethodError, KeyError
         raise Error, "Malformed GitHub API response"

@@ -24,7 +24,7 @@ for (const [action, names] of Object.entries(inputs)) {
 }
 const rerun = fs.readFileSync('actions/retry-unacquired/action.yml', 'utf8');
 const rerunInputs = [...rerun.split('inputs:\n')[1].split(/^runs:/m)[0].matchAll(/^  ([a-z-]+):$/gm)].map(match => match[1]);
-assert.deepEqual(rerunInputs, ['github-token', 'run-id', 'run-attempt', 'workflows', 'runner-label', 'max-attempts']);
+assert.deepEqual(rerunInputs, ['github-token', 'run-id', 'run-attempt', 'workflows', 'per-branch-workflows', 'runner-label', 'max-attempts']);
 assert(!/^\s+(?:- )?uses:/m.test(rerun), 'Retry must not run other actions or check out code');
 assert(!rerun.split('run: ')[1].includes('${{'), 'Retry inputs must reach the shell as environment variables');
 const token = fs.readFileSync('actions/repository-token/action.yml', 'utf8');

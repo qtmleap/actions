@@ -101,8 +101,10 @@ class HostedRunnerTest < Minitest::Test
     when :waiting then page(@pending, "workflow_runs", query)
     when :pull then @pulls.fetch(number)
     when :history
-      raise "Unfiltered history" unless query["branch"] == @run[:head_branch] && query["event"] == @run[:event]
-      page(@newer + [@run], "workflow_runs", query)
+      # Runs without a branch or event of their own belong to the branch and event of the run under test.
+      records = @newer.map { |other| { head_branch: @run[:head_branch], event: @run[:event] }.merge(other) } + [@run]
+      records = records.select { |other| [nil, other[:head_branch]].include?(query["branch"]) && [nil, other[:event]].include?(query["event"]) }
+      page(records, "workflow_runs", query)
     end
   end
 
@@ -110,9 +112,9 @@ class HostedRunnerTest < Minitest::Test
     @api ||= FakeApi.new { |route, query| answer(route, query) }
   end
 
-  def retry_run(attempt: 1, max_attempts: 10)
+  def retry_run(attempt: 1, max_attempts: 10, per_branch: [INTEGRATION])
     Hosted::Retry.new(api: api, repository: REPO, run_id: RUN, attempt: attempt, workflows: [INTEGRATION, DEPLOYMENT],
-      label: "xcode-27", max_attempts: max_attempts, sleeper: ->(_) {}).call
+      per_branch_workflows: per_branch, label: "xcode-27", max_attempts: max_attempts, sleeper: ->(_) {}).call
   end
 
   def assert_retried(**options)
@@ -223,6 +225,46 @@ class HostedRunnerTest < Minitest::Test
   def test_superseded_push_is_refused
     @newer = [{ id: 501, run_number: 36 }]
     assert_refused(/newer run/)
+  end
+
+  # develop #35 timed out, master #36 uploaded. Both ship the same app, so #35 must not follow.
+  def test_newer_deployment_of_another_branch_or_event_is_not_overtaken
+    [{ head_branch: "master" }, { head_branch: "master", status: "in_progress" }, { head_branch: "master", conclusion: "cancelled" },
+     { event: "workflow_dispatch" }].each do |other|
+      setup
+      @api = nil
+      @newer = [{ id: 501, run_number: 36 }.merge(other)]
+      assert_refused(/newer run/)
+    end
+  end
+
+  def test_older_runs_of_other_branches_and_events_do_not_block_a_deployment
+    @newer = [{ id: 499, run_number: 34, head_branch: "master" }, { id: 498, run_number: 33, event: "workflow_dispatch" }]
+    assert_retried
+  end
+
+  def test_unfiltered_history_must_be_complete
+    @newer = [{ id: 498, run_number: 33, event: "workflow_dispatch" }]
+    # The missing record may be the newer deployment of the other branch.
+    @broken = { history: ->(query, _) { page([@run] + @newer, "workflow_runs", query).merge("total_count" => 3) } }
+    assert_undecided(/Incomplete/)
+  end
+
+  def test_integration_is_superseded_only_within_its_branch_and_event
+    integration_pull
+    @newer = [{ id: 501, run_number: 36, head_branch: "feat/other" }, { id: 502, run_number: 37, event: "push" }]
+    assert_retried
+    @api = nil
+    @newer << { id: 503, run_number: 38 }
+    assert_refused(/same branch/)
+  end
+
+  # Forgetting the setting may cost a retry but never lets a run overtake another branch.
+  def test_every_workflow_is_checked_across_branches_unless_listed
+    integration_pull
+    @newer = [{ id: 501, run_number: 36, head_branch: "feat/other" }]
+    assert_refused(/newer run/, per_branch: [])
+    assert_undecided(/per-branch/, per_branch: [".github/workflows/other.yaml"])
   end
 
   def test_waiting_deployment_of_another_branch_is_not_displaced
@@ -386,6 +428,16 @@ class HostedRunnerTest < Minitest::Test
     @run.merge!(run_attempt: 2, status: "in_progress")
     @newer = [{ id: 501, run_number: 36, status: "completed", conclusion: "success" }]
     assert_match(/newer run/, assert_raises(Hosted::Error) { guard }.message)
+  end
+
+  def test_guard_refuses_after_a_newer_deployment_of_another_branch_or_event
+    [{ head_branch: "master", conclusion: "success" }, { event: "workflow_dispatch" }].each do |other|
+      setup
+      @api = nil
+      @run.merge!(run_attempt: 2, status: "in_progress")
+      @newer = [{ id: 501, run_number: 36 }.merge(other)]
+      assert_match(/newer run/, assert_raises(Hosted::Error) { guard }.message)
+    end
   end
 
   def test_guard_does_not_accept_a_first_attempt
