@@ -154,19 +154,38 @@ A run is rerun only when all of these hold; everything else is left alone.
    "Never acquired" needs all of: conclusion `cancelled`, the `runner-label` label, no
    runner, no steps, the annotation "The job was not acquired by Runner of type hosted
    even after multiple attempts", and no annotation about a cancellation.
-4. No newer run of the same workflow, branch and event exists. A pull request must be
-   open with this head commit. For a push, no other run of the workflow may be waiting,
-   because a rerun would push it out of a shared concurrency group.
+4. No newer run of the same workflow, branch and event is listed. A pull request must be
+   open with this head commit. For a push, no other run of the workflow may be waiting.
 
-A refusal is a green run with the reason in the job summary. An API error or malformed
+Every job of attempt N must carry `run_attempt` N ("Re-run failed jobs" lists finished
+jobs again with a new id and the new number), and every list must hold exactly
+`total_count` different records. A list that changes while it is read is read again, up
+to three times.
+
+**These are reads, not locks.** A newer run can be created after the last check and before
+the rerun request. The caller's concurrency groups must make that harmless:
+
+- A group with side effects needs `queue: max` and `cancel-in-progress: false`. The
+  default keeps one waiting run, and a rerun would evict it. GitHub keeps up to 100
+  waiting runs and does not guarantee their order, so the job itself must refuse an older
+  revision (see below). actionlint 1.7.12 does not know `queue` yet; ignore that one
+  message for that one file.
+- A group with `cancel-in-progress: true` needs a separate group for reruns, for example
+  by appending `${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}`.
+  A newer push then no longer stops a rerun that is already active.
+
+A retry is best effort and can be missed. A refusal is a green run with the reason in the job summary. An API error or malformed
 answer reruns nothing and fails the job, so the lost retry is visible.
 
 Upload jobs must not trust the rerun. Before using credentials they call
 `SharedCI::HostedRunner::RerunGuard.verify!(api:, repository:, run_id:, attempt:, sha:,
 branch:, workflow:, job_name:, label:)`, which reads every earlier attempt from the API
 and raises `SharedCI::HostedRunner::Error` unless `job_name` was never acquired in all of
-them and no newer run exists. It needs `actions: read` and `checks: read`. Call it again
-where the policy is enforced; never pass its result along as a variable or output.
+them, no job id appears in two attempts, and no newer run is listed. It needs
+`actions: read` and `checks: read`. Call it again where the policy is enforced; never pass
+its result along as a variable or output. It cannot notice a list that GitHub serves
+consistently out of date, so the job must also compare its commit with the live branch tip
+right before the upload, inside a concurrency group that serializes uploads.
 Workflow-level job names must be unique for the guarded job.
 
 ## Pin publication gate

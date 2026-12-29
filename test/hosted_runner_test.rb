@@ -3,6 +3,7 @@ require "tmpdir"
 require "open3"
 require "rbconfig"
 require "yaml"
+require "uri"
 require_relative "../runtime/hosted_runner"
 
 # The shapes follow real qtmleap/Musicfin runs 52473646473 (a person cancelled attempt 1, attempt 2 timed out)
@@ -17,12 +18,14 @@ class HostedRunnerTest < Minitest::Test
   INTEGRATION = ".github/workflows/integration.yaml"
   DEPLOY = "Deploy to TestFlight"
 
+  # Answers like GitHub: filters and pages are applied to one set of records, so a test describes the
+  # records (or one broken answer) and not the requests the code happens to make.
   class FakeApi
     attr_reader :posts, :gets
     attr_accessor :before_get
 
-    def initialize(responses)
-      @responses = responses
+    def initialize(&answer)
+      @answer = answer
       @posts = []
       @gets = []
     end
@@ -30,7 +33,8 @@ class HostedRunnerTest < Minitest::Test
     def get(path)
       @gets << path
       before_get&.call(path, @gets)
-      value = @responses.fetch(path) { raise Hosted::Error, "GitHub API returned 404 for #{path}" }
+      route, query = path.split("?", 2)
+      value = @answer.call(route, URI.decode_www_form(query.to_s).to_h)
       raise value if value.is_a?(Exception)
       JSON.parse(JSON.generate(value))
     end
@@ -43,17 +47,17 @@ class HostedRunnerTest < Minitest::Test
 
   def setup
     @run = { id: RUN, run_attempt: 1, run_number: 35, workflow_id: 9, status: "completed", conclusion: "failure", path: DEPLOYMENT,
-             event: "push", head_branch: "develop", head_sha: SHA, repository: { full_name: REPO }, pull_requests: [] }
+             event: "push", created_at: "2026-12-29T07:32:35Z", head_branch: "develop", head_sha: SHA, repository: { full_name: REPO }, pull_requests: [] }
     @attempts = { 1 => [job(1, "Verify merge", "success"), job(2, DEPLOY, "timeout")] }
     @notes = Hash.new { |notes, id| notes[id] = [] }
     @notes[2] = [TIMEOUT]
     @newer = []
     @pending = []
     @pulls = {}
-    @overrides = {}
+    @broken = {}
   end
 
-  def job(id, name, kind, label: "xcode-27")
+  def job(id, name, kind, label: "xcode-27", attempt: 1)
     ran = { runner_id: 7, runner_name: "GitHub Actions 7", steps: [{ name: "Set up job" }] }
     idle = { runner_id: 0, runner_name: "", steps: [] }
     facts = case kind
@@ -62,7 +66,7 @@ class HostedRunnerTest < Minitest::Test
             when "skipped" then idle.merge(conclusion: "skipped", runner_id: nil, runner_name: nil)
             else ran.merge(conclusion: kind)
             end
-    { id: id, run_id: RUN, name: name, status: "completed", labels: [label] }.merge(facts)
+    { id: id, run_id: RUN, run_attempt: attempt, name: name, status: "completed", labels: [label] }.merge(facts)
   end
 
   def integration_pull
@@ -70,21 +74,45 @@ class HostedRunnerTest < Minitest::Test
     @pulls[12] = { number: 12, state: "open", head: { sha: SHA } }
   end
 
-  def api
+  def page(records, key, query)
+    offset = (query.fetch("page", "1").to_i - 1) * 100
+    { "total_count" => records.length, key => records[offset, 100] || [] }
+  end
+
+  def answer(route, query)
     base = "repos/#{REPO}"
-    branch = CGI.escape(@run[:head_branch])
-    responses = { "#{base}/actions/runs/#{RUN}" => @run }
-    @attempts.each { |number, jobs| responses["#{base}/actions/runs/#{RUN}/attempts/#{number}/jobs?per_page=100&page=1"] = { total_count: jobs.length, jobs: jobs } }
-    @attempts.values.flatten.each { |entry| responses["#{base}/check-runs/#{entry[:id]}/annotations?per_page=100"] = @notes[entry[:id]].map { |text| { annotation_level: "failure", message: text } } }
-    responses["#{base}/actions/workflows/9/runs?branch=#{branch}&event=#{@run[:event]}&per_page=100"] = { workflow_runs: @newer + [@run] }
-    responses["#{base}/actions/workflows/9/runs?status=pending&per_page=100"] = { workflow_runs: @pending }
-    @pulls.each { |number, pull| responses["#{base}/pulls/#{number}"] = pull }
-    @api ||= FakeApi.new(responses.merge(@overrides))
+    kind = case route
+           when "#{base}/actions/runs/#{RUN}" then :run
+           when %r{\A#{base}/actions/runs/#{RUN}/attempts/(\d+)/jobs\z} then :jobs
+           when %r{\A#{base}/check-runs/(\d+)/annotations\z} then :notes
+           when "#{base}/actions/workflows/9/runs" then query.key?("status") ? :waiting : :history
+           when %r{\A#{base}/pulls/(\d+)\z} then :pull
+           else raise "Unexpected request #{route}"
+           end
+    number = Regexp.last_match && Regexp.last_match[1].to_i
+    if @broken.key?(kind)
+      broken = @broken[kind]
+      return broken.respond_to?(:call) ? broken.call(query, number) : broken
+    end
+    case kind
+    when :run then @run
+    when :jobs then page(@attempts.fetch(number), "jobs", query)
+    when :notes then @notes[number].map { |text| { annotation_level: "failure", message: text } }
+    when :waiting then page(@pending, "workflow_runs", query)
+    when :pull then @pulls.fetch(number)
+    when :history
+      raise "Unfiltered history" unless query["branch"] == @run[:head_branch] && query["event"] == @run[:event]
+      page(@newer + [@run], "workflow_runs", query)
+    end
+  end
+
+  def api
+    @api ||= FakeApi.new { |route, query| answer(route, query) }
   end
 
   def retry_run(attempt: 1, max_attempts: 10)
     Hosted::Retry.new(api: api, repository: REPO, run_id: RUN, attempt: attempt, workflows: [INTEGRATION, DEPLOYMENT],
-      label: "xcode-27", max_attempts: max_attempts).call
+      label: "xcode-27", max_attempts: max_attempts, sleeper: ->(_) {}).call
   end
 
   def assert_retried(**options)
@@ -169,7 +197,7 @@ class HostedRunnerTest < Minitest::Test
 
   def test_attempt_below_the_limit_is_retried_and_the_limit_is_refused
     @run[:run_attempt] = 9
-    @attempts = { 9 => @attempts[1] }
+    @attempts = { 9 => @attempts[1].each { |entry| entry[:run_attempt] = 9 } }
     assert_retried(attempt: 9)
     @api = nil
     @run[:run_attempt] = 10
@@ -221,37 +249,80 @@ class HostedRunnerTest < Minitest::Test
   end
 
   def test_any_api_error_or_missing_data_reruns_nothing
-    base = "repos/#{REPO}"
-    [
-      "#{base}/actions/runs/#{RUN}", "#{base}/actions/runs/#{RUN}/attempts/1/jobs?per_page=100&page=1", "#{base}/check-runs/2/annotations?per_page=100",
-      "#{base}/actions/workflows/9/runs?branch=develop&event=push&per_page=100", "#{base}/actions/workflows/9/runs?status=pending&per_page=100"
-    ].each do |path|
+    %i[run jobs notes history waiting].each do |kind|
       [Hosted::Error.new("GitHub API returned 500"), {}, [], nil].each do |bad|
-        next if bad == [] && path.include?("annotations") # No note is an ordinary refusal, tested above.
+        next if bad == [] && kind == :notes # No note is an ordinary refusal, tested above.
         setup
         @api = nil
-        @overrides = { path => bad }
+        @broken = { kind => bad }
         assert_undecided
       end
     end
   end
 
-  def test_incomplete_job_list_and_missing_history_rerun_nothing
-    @overrides = { "repos/#{REPO}/actions/runs/#{RUN}/attempts/1/jobs?per_page=100&page=1" => { total_count: 3, jobs: @attempts[1] } }
+  def test_job_from_another_attempt_reruns_nothing
+    @run[:run_attempt] = 2
+    @attempts[2] = @attempts[1]
+    assert_undecided(/another attempt/, attempt: 2)
+  end
+
+  # Every list must hold exactly total_count different records, whatever page or list it is.
+  def test_incomplete_or_inconsistent_lists_rerun_nothing
+    run = { id: RUN, run_number: 35 }
+    {
+      "one of two runs" => { history: { total_count: 2, workflow_runs: [run] } },
+      "positive count without runs" => { history: { total_count: 1, workflow_runs: [] } },
+      "count below the records" => { history: { total_count: 0, workflow_runs: [run] } },
+      "missing count" => { history: { workflow_runs: [run] } },
+      "same run twice" => { history: { total_count: 2, workflow_runs: [run, run] } },
+      "same run twice counted once" => { history: { total_count: 1, workflow_runs: [run, run] } },
+      "total that grows on page 2" => { history: ->(query, _) {
+        filler = (0...100).map { |number| { id: 5000 + number, run_number: 1 } }
+        page(filler + [run], "workflow_runs", query).merge("total_count" => query["page"] == "1" ? 101 : 102)
+      } },
+      "history without this run" => { history: { total_count: 1, workflow_runs: [{ id: 1, run_number: 2 }] } },
+      "empty history" => { history: { total_count: 0, workflow_runs: [] } },
+      "waiting run left out" => { waiting: { total_count: 1, workflow_runs: [] } },
+      "one of three jobs left out" => { jobs: { total_count: 3, jobs: @attempts[1] } }
+    }.each do |name, broken|
+      setup
+      @api = nil
+      @broken = broken
+      assert_raises(Hosted::Error, name) { retry_run }
+      assert_empty api.posts, name
+    end
+  end
+
+  def test_all_pages_are_read_before_a_run_counts_as_newest
+    others = (0...110).map { |number| { id: 5000 + number, run_number: 1 } }
+    @broken = { history: ->(query, _) { page([@run] + others + [{ id: 501, run_number: 36 }], "workflow_runs", query) } }
+    assert_refused(/newer run/)
+  end
+
+  def test_a_list_that_changes_between_pages_is_read_again_from_the_start
+    older = (0...105).map { |number| { id: 5000 + number, run_number: 1 } }
+    lists = [[@run] + older, [{ id: 501, run_number: 36 }, @run] + older]
+    # The new run arrives after page 1 was served, so page 2 belongs to a longer list.
+    seen = 0
+    @broken = { history: ->(query, _) { page(lists[(seen += 1) == 1 ? 0 : 1], "workflow_runs", query) } }
+    assert_refused(/newer run/)
+  end
+
+  def test_a_list_that_never_settles_reruns_nothing
+    calls = 0
+    @broken = { history: ->(query, _) { page([@run], "workflow_runs", query).merge("total_count" => 100 + (calls += 1)) } }
     assert_undecided(/Incomplete/)
-    @api = nil
-    @overrides = { "repos/#{REPO}/actions/workflows/9/runs?branch=develop&event=push&per_page=100" => { workflow_runs: [{ id: 1, run_number: 2 }] } }
-    assert_undecided(/missing from its workflow history/)
+    assert_operator calls, :<=, 5
   end
 
   def guard(attempt: 2, **overrides)
     Hosted::RerunGuard.verify!(**{ api: api, repository: REPO, run_id: RUN, attempt: attempt, sha: SHA, branch: "develop",
-                                   workflow: DEPLOYMENT, job_name: DEPLOY, label: "xcode-27" }.merge(overrides))
+                                   workflow: DEPLOYMENT, job_name: DEPLOY, label: "xcode-27", sleeper: ->(_) {} }.merge(overrides))
   end
 
   def test_guard_accepts_only_unstarted_earlier_attempts
     @run.merge!(run_attempt: 3, status: "in_progress")
-    @attempts[2] = [job(11, "Verify merge", "success"), job(12, DEPLOY, "timeout")]
+    @attempts[2] = [job(11, "Verify merge", "success", attempt: 2), job(12, DEPLOY, "timeout", attempt: 2)]
     @notes[12] = [TIMEOUT]
     assert guard(attempt: 3)
     # One started attempt anywhere in the history is enough to refuse, even behind a later timeout.
@@ -273,7 +344,8 @@ class HostedRunnerTest < Minitest::Test
       "superseded" => -> { @newer = [{ id: 501, run_number: 36 }] },
       "other commit" => -> { @run[:head_sha] = "b" * 40 },
       "other attempt" => -> { @run[:run_attempt] = 3 },
-      "api error" => -> { @overrides = { "repos/#{REPO}/check-runs/2/annotations?per_page=100" => Hosted::Error.new("GitHub API returned 403") } }
+      "api error" => -> { @broken = { notes: Hosted::Error.new("GitHub API returned 403") } },
+      "history that hides a run" => -> { @broken = { history: { total_count: 2, workflow_runs: [{ id: RUN, run_number: 35 }] } } }
     }
     assert guard
     cases.each do |name, change|
@@ -283,6 +355,37 @@ class HostedRunnerTest < Minitest::Test
       change.call
       assert_raises(Hosted::Error, name) { guard }
     end
+  end
+
+  # Attempt 2 uploaded, but GitHub answers its endpoint with the records of attempt 1.
+  def test_guard_refuses_stale_records_of_another_attempt
+    @run.merge!(run_attempt: 3, status: "in_progress")
+    @attempts[2] = @attempts[1]
+    assert_match(/another attempt/, assert_raises(Hosted::Error) { guard(attempt: 3) }.message)
+  end
+
+  def test_guard_refuses_one_deploy_job_id_for_two_attempts
+    @run.merge!(run_attempt: 3, status: "in_progress")
+    @attempts[2] = [job(11, "Verify merge", "success", attempt: 2), job(2, DEPLOY, "timeout", attempt: 2)]
+    assert_match(/reuses/, assert_raises(Hosted::Error) { guard(attempt: 3) }.message)
+  end
+
+  # Musicfin run 52454349326: "Re-run failed jobs" lists finished jobs again under a new id and the new
+  # attempt number, and keeps their first start time and runner.
+  def test_jobs_carried_over_by_a_rerun_are_accepted
+    @run.merge!(run_attempt: 4, status: "in_progress")
+    [2, 3].each do |attempt|
+      @attempts[attempt] = [job(attempt * 10, "Verify merge", "success", attempt: attempt), job(attempt * 10 + 1, DEPLOY, "timeout", attempt: attempt)]
+      @notes[attempt * 10 + 1] = [TIMEOUT]
+    end
+    assert guard(attempt: 4)
+  end
+
+  # A retry that is queued behind a newer deployment must not upload the older revision afterwards.
+  def test_guard_refuses_an_older_run_after_a_newer_one_finished
+    @run.merge!(run_attempt: 2, status: "in_progress")
+    @newer = [{ id: 501, run_number: 36, status: "completed", conclusion: "success" }]
+    assert_match(/newer run/, assert_raises(Hosted::Error) { guard }.message)
   end
 
   def test_guard_does_not_accept_a_first_attempt

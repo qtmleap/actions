@@ -1,7 +1,7 @@
 # frozen_string_literal: true
-require "cgi"
 require "json"
 require "net/http"
+require "time"
 
 module SharedCI
   # GitHub cancels a job after about 15 minutes when no hosted runner is available. Such a job never ran,
@@ -19,6 +19,7 @@ module SharedCI
     WORKFLOW = %r{\A\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\z}
     PER_PAGE = 100
     MAX_PAGES = 10
+    LIST_TRIES = 3
     # GitHub allows 50 reruns of one run.
     MAX_RUN_ATTEMPT = 51
 
@@ -71,8 +72,9 @@ module SharedCI
     end
 
     # Read-only questions about one run, shared by Retry and RerunGuard.
+    # Each answer describes the moment of the request. Concurrency groups, not these reads, keep runs apart.
     class Evidence
-      def initialize(api:, repository:, run_id:, label:)
+      def initialize(api:, repository:, run_id:, label:, sleeper: ->(seconds) { sleep(seconds) })
         raise Error, "Invalid repository" unless repository.is_a?(String) && repository.match?(REPOSITORY)
         raise Error, "Invalid run id" unless run_id.is_a?(Integer) && run_id.positive?
         raise Error, "Invalid runner label" unless label.is_a?(String) && label.match?(/\A[A-Za-z0-9_.-]+\z/)
@@ -80,20 +82,21 @@ module SharedCI
         @repository = repository
         @run_id = run_id
         @label = label
+        @sleeper = sleeper
       end
 
       def run
         run = @api.get("repos/#{@repository}/actions/runs/#{@run_id}")
         valid = run.is_a?(Hash) && run["id"] == @run_id && run.dig("repository", "full_name") == @repository &&
           %w[run_attempt run_number workflow_id].all? { |key| run[key].is_a?(Integer) && run[key].positive? } &&
-          %w[status path event head_branch].all? { |key| run[key].is_a?(String) && !run[key].empty? } &&
+          %w[status path event head_branch created_at].all? { |key| run[key].is_a?(String) && !run[key].empty? } &&
           run["head_sha"].is_a?(String) && run["head_sha"].match?(SHA)
         raise Error, "Malformed workflow run" unless valid
         run
       end
 
       def jobs(attempt)
-        items = paginate("repos/#{@repository}/actions/runs/#{@run_id}/attempts/#{attempt}/jobs", "jobs")
+        items = records("repos/#{@repository}/actions/runs/#{@run_id}/attempts/#{attempt}/jobs?", "jobs")
         raise Error, "Attempt #{attempt} has no jobs" if items.empty?
         valid = items.all? do |job|
           job["run_id"] == @run_id && job["id"].is_a?(Integer) && job["id"].positive? && job["name"].is_a?(String) &&
@@ -101,6 +104,9 @@ module SharedCI
             job.key?("runner_id") && job.key?("runner_name") && job.key?("conclusion")
         end
         raise Error, "Malformed jobs for attempt #{attempt}" unless valid
+        # "Re-run failed jobs" lists the finished jobs again with a new id and the new attempt number, so this
+        # holds for every job. Anything else is the record of another attempt and proves nothing about this one.
+        raise Error, "Attempt #{attempt} was answered with jobs of another attempt" unless items.all? { |job| job["run_attempt"] == attempt }
         raise Error, "Attempt #{attempt} has unfinished jobs" unless items.all? { |job| job["status"] == "completed" }
         items
       end
@@ -114,20 +120,21 @@ module SharedCI
         messages.any? { |message| message.match?(TIMEOUT) } && messages.none? { |message| message.match?(CANCELLED) }
       end
 
-      # Runs of the same workflow, branch and event that were started later.
+      # Runs of the same workflow, branch and event that were started later. Asking only for runs created around
+      # or after this one keeps the list short enough to be read completely.
       def newer_run?(run)
-        query = "branch=#{CGI.escape(run['head_branch'])}&event=#{CGI.escape(run['event'])}"
-        # The list is newest first, so one page either holds this run or is full of newer ones.
-        listed = workflow_runs(run, query)
-        raise Error, "The run is missing from its workflow history" if listed.empty?
-        newer = listed.any? { |other| other["run_number"] > run["run_number"] }
-        raise Error, "The run is missing from its workflow history" unless newer || listed.any? { |other| other["id"] == run["id"] }
-        newer
+        since = (Time.iso8601(run["created_at"]) - 600).utc.iso8601
+        listed = workflow_runs(run, branch: run["head_branch"], event: run["event"], created: ">=#{since}")
+        raise Error, "The run is missing from its workflow history" unless listed.any? { |other| other["id"] == run["id"] }
+        listed.any? { |other| other["run_number"] > run["run_number"] }
+      rescue ArgumentError
+        raise Error, "Malformed workflow run"
       end
 
-      # A concurrency group keeps one waiting run. A rerun would push a waiting run of another branch out.
+      # Without `queue: max` a concurrency group keeps one waiting run, and a rerun would push it out. A run may
+      # start waiting right after this answer, so the caller's group must use `queue: max` as well.
       def waiting_run?(run)
-        workflow_runs(run, "status=pending").any? { |other| other["id"] != run["id"] }
+        workflow_runs(run, status: "pending").any? { |other| other["id"] != run["id"] }
       end
 
       def current_pull?(run)
@@ -154,23 +161,36 @@ module SharedCI
       end
 
       def workflow_runs(run, query)
-        response = @api.get("repos/#{@repository}/actions/workflows/#{run['workflow_id']}/runs?#{query}&per_page=#{PER_PAGE}")
-        items = response.is_a?(Hash) ? response["workflow_runs"] : nil
-        valid = items.is_a?(Array) && items.all? { |item| item.is_a?(Hash) && item["id"].is_a?(Integer) && item["run_number"].is_a?(Integer) }
-        raise Error, "Malformed workflow run list" unless valid
+        items = records("repos/#{@repository}/actions/workflows/#{run['workflow_id']}/runs?#{URI.encode_www_form(query)}&", "workflow_runs")
+        raise Error, "Malformed workflow run list" unless items.all? { |item| item["run_number"].is_a?(Integer) }
         items
       end
 
-      def paginate(path, key)
+      # All records or an error. A run that appears between two pages changes total_count or repeats a record;
+      # the list is then read again from page 1, and refused when it does not settle.
+      def records(prefix, key)
+        LIST_TRIES.times do |index|
+          @sleeper.call(index * 2) if index.positive?
+          items = complete_list(prefix, key)
+          return items if items
+        end
+        raise Error, "Incomplete #{key} list"
+      end
+
+      def complete_list(prefix, key)
         items = []
+        total = nil
         (1..MAX_PAGES).each do |page|
-          response = @api.get("#{path}?per_page=#{PER_PAGE}&page=#{page}")
+          response = @api.get("#{prefix}per_page=#{PER_PAGE}&page=#{page}")
           batch = response.is_a?(Hash) ? response[key] : nil
-          raise Error, "Malformed #{key} list" unless batch.is_a?(Array) && batch.all? { |item| item.is_a?(Hash) } && response["total_count"].is_a?(Integer)
+          valid = batch.is_a?(Array) && batch.all? { |item| item.is_a?(Hash) && item["id"].is_a?(Integer) } &&
+            response["total_count"].is_a?(Integer)
+          raise Error, "Malformed #{key} list" unless valid
+          total ||= response["total_count"]
+          return nil unless response["total_count"] == total
           items.concat(batch)
-          next if batch.length == PER_PAGE
-          raise Error, "Incomplete #{key} list" unless items.length == response["total_count"]
-          return items
+          next if batch.length == PER_PAGE && items.length < total
+          return items.length == total && items.map { |item| item["id"] }.uniq.length == total ? items : nil
         end
         raise Error, "Too many #{key}"
       end
@@ -180,11 +200,11 @@ module SharedCI
     class Retry
       Result = Struct.new(:rerun, :reason)
 
-      def initialize(api:, repository:, run_id:, attempt:, workflows:, label:, max_attempts: 10)
+      def initialize(api:, repository:, run_id:, attempt:, workflows:, label:, max_attempts: 10, **evidence)
         raise Error, "Invalid run attempt" unless attempt.is_a?(Integer) && attempt.between?(1, MAX_RUN_ATTEMPT)
         raise Error, "Invalid attempt limit" unless max_attempts.is_a?(Integer) && max_attempts.between?(1, MAX_RUN_ATTEMPT)
         raise Error, "Invalid workflow list" unless workflows.is_a?(Array) && !workflows.empty? && workflows.all? { |path| path.is_a?(String) && path.match?(WORKFLOW) }
-        @evidence = Evidence.new(api: api, repository: repository, run_id: run_id, label: label)
+        @evidence = Evidence.new(api: api, repository: repository, run_id: run_id, label: label, **evidence)
         @attempt = attempt
         @workflows = workflows
         @label = label
@@ -195,7 +215,8 @@ module SharedCI
         run = @evidence.run
         refusal = refuse_run(run) || refuse_jobs || refuse_superseded(run)
         return Result.new(false, refusal) if refusal
-        # The checks above take several requests; someone may have rerun it meanwhile.
+        # The checks above take several requests; someone may have rerun it meanwhile. GitHub refuses a rerun of
+        # an active run, but nothing here can stop a newer run from being created before the next request.
         refusal = refuse_run(@evidence.run)
         return Result.new(false, refusal) if refusal
         @evidence.rerun_failed_jobs!
@@ -237,16 +258,21 @@ module SharedCI
     module RerunGuard
       module_function
 
-      def verify!(api:, repository:, run_id:, attempt:, sha:, branch:, workflow:, job_name:, label:)
+      def verify!(api:, repository:, run_id:, attempt:, sha:, branch:, workflow:, job_name:, label:, **evidence_options)
         raise Error, "Invalid run attempt" unless attempt.is_a?(Integer) && attempt.between?(2, MAX_RUN_ATTEMPT)
-        evidence = Evidence.new(api: api, repository: repository, run_id: run_id, label: label)
+        evidence = Evidence.new(api: api, repository: repository, run_id: run_id, label: label, **evidence_options)
         run = evidence.run
         unless run["run_attempt"] == attempt && run["head_sha"] == sha && run["head_branch"] == branch &&
             run["path"] == workflow && run["event"] == "push"
           raise Error, "The workflow run does not match this job"
         end
+        seen = []
         (1...attempt).each do |earlier|
-          jobs = evidence.jobs(earlier).select { |job| job["name"] == job_name }
+          listed = evidence.jobs(earlier)
+          ids = listed.map { |job| job["id"] }
+          raise Error, "Attempt #{earlier} reuses a job of an earlier attempt" if (seen & ids).any?
+          seen.concat(ids)
+          jobs = listed.select { |job| job["name"] == job_name }
           raise Error, "Attempt #{earlier} does not have exactly one #{job_name} job" unless jobs.length == 1
           raise Error, "Attempt #{earlier} may have started #{job_name}" unless evidence.never_acquired?(jobs.first)
         end
