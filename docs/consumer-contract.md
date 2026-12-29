@@ -5,7 +5,7 @@ checks, runner labels, cleanup/recovery and distribution/publication policy.
 
 ## Stable action inputs
 
-All seven composites accept `repo-root` (default `.`), resolved safely inside
+The seven app composites accept `repo-root` (default `.`), resolved safely inside
 `GITHUB_WORKSPACE` before reading the lock or running helpers. For nested checkouts
 set `repo-root: Kotatsu`; `working-directory` and adapter paths are relative to that
 app root. `release-record` accepts `expected-source-sha` (default `github.sha`);
@@ -32,6 +32,11 @@ an explicitly supplied root, with every digest still checked.
 | repository-token | `client-id`, `private-key`, `repository` (`match` or `QuantumLeap`) | `token` |
 | run-adapter | `adapter`, `operation`, `argv-json` (default `[]`), `working-directory` (default `.`) | none |
 | release-record | `name`, `path`, `if-no-files-found` (`ignore`, `warn`, `error`; default `ignore`) | none |
+| retry-unacquired | `github-token`, `run-id`, `run-attempt`, `workflows`, `runner-label`, `max-attempts` (default `10`) | none |
+
+`retry-unacquired` is separate: it runs from a `workflow_run` workflow without any
+checkout, so it has no `repo-root` and reads no lock. See "Retry of jobs that never
+got a Mac" below.
 
 Verify jobs need caller permissions `contents: read`, `pull-requests: read`,
 `checks: read`, `actions: read`, a full-history exact-SHA checkout with
@@ -110,6 +115,59 @@ Children use `Environment.child(provided_env)` and `unsetenv_others: true`; omit
 noncredentials are not inherited, agent sockets/registry credentials are scrubbed. Adapters retain
 entitlements/icons/Sparkle validation and all build/promote/physical evidence,
 R2/website destination and publication decisions. The runtime never publishes.
+
+## Retry of jobs that never got a Mac
+
+GitHub cancels a job after about 15 minutes when no hosted runner is available.
+`actions/retry-unacquired` reruns the failed jobs of such a run. The caller is a small
+workflow on `workflow_run` / `completed`. **GitHub only starts it from the file on the
+default branch.** Caller permissions are `actions: write` (rerun), `checks: read`
+(annotations) and `pull-requests: read` (is the PR still open at this commit).
+
+```yaml
+on:
+  workflow_run:
+    workflows: [Integration, Deployment]
+    types: [completed]
+permissions: {}
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    permissions: { actions: write, checks: read, pull-requests: read }
+    steps:
+      - uses: qtmleap/actions/actions/retry-unacquired@<FULL_SHA>
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          run-attempt: ${{ github.event.workflow_run.run_attempt }}
+          workflows: .github/workflows/integration.yaml .github/workflows/deployment.yaml
+          runner-label: xcode-27
+```
+
+A run is rerun only when all of these hold; everything else is left alone.
+
+1. The event's attempt is still the current one, it is completed, and it is below
+   `max-attempts`. This is checked again right before the rerun.
+2. The run is a `push` or `pull_request` run of a listed workflow path.
+3. At least one job was never acquired, and every other job succeeded or was skipped.
+   "Never acquired" needs all of: conclusion `cancelled`, the `runner-label` label, no
+   runner, no steps, the annotation "The job was not acquired by Runner of type hosted
+   even after multiple attempts", and no annotation about a cancellation.
+4. No newer run of the same workflow, branch and event exists. A pull request must be
+   open with this head commit. For a push, no other run of the workflow may be waiting,
+   because a rerun would push it out of a shared concurrency group.
+
+A refusal is a green run with the reason in the job summary. An API error or malformed
+answer reruns nothing and fails the job, so the lost retry is visible.
+
+Upload jobs must not trust the rerun. Before using credentials they call
+`SharedCI::HostedRunner::RerunGuard.verify!(api:, repository:, run_id:, attempt:, sha:,
+branch:, workflow:, job_name:, label:)`, which reads every earlier attempt from the API
+and raises `SharedCI::HostedRunner::Error` unless `job_name` was never acquired in all of
+them and no newer run exists. It needs `actions: read` and `checks: read`. Call it again
+where the policy is enforced; never pass its result along as a variable or output.
+Workflow-level job names must be unique for the guarded job.
 
 ## Pin publication gate
 
